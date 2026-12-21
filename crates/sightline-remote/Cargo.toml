@@ -1,0 +1,15 @@
+[package]
+name = "sightline-remote"
+version = "0.1.0"
+description = "Sightline's live control channel: the messages an add-on and Sightline exchange (types only)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

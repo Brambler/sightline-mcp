@@ -1,0 +1,56 @@
+[package]
+name = "sightline-mcp"
+version = "0.1.0"
+description = "An MCP server (stdio) that lets an LLM client drive a running Sightline over its live control channel."
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT"
+publish = false
+
+# Its own workspace: the add-on is built and shipped apart from Sightline.
+[workspace]
+resolver = "3"
+members = ["crates/sightline-remote"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[[bin]]
+name = "sightline-mcp"
+path = "src/main.rs"
+
+[dependencies]
+sightline-remote = { path = "crates/sightline-remote" }
+rmcp = { version = "=3.11.0", default-features = false, features = ["server", "macros", "transport-io"] }
+tokio = { version = "1", features = ["rt", "macros", "io-std", "io-util", "net", "time", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "io-std", "io-util", "net", "time", "sync", "process"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Small and quick to build: no debug info, no incremental cache.
+[profile.dev]
+debug = false
+incremental = false
+
+[profile.test]
+debug = false
+incremental = false
+
+[profile.release]
+incremental = false
