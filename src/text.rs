@@ -27,9 +27,7 @@ pub fn is_clean(s: &str) -> bool {
     !s.chars().any(is_unsafe_char)
 }
 
-/// Cleans every string in a JSON value, keys included, without cutting
-/// them. Used on replies the add-on passes through without a typed shape
-/// (the movie commands).
+/// Cleans every string in a JSON value, keys included, without cutting them.
 pub fn clean_value(v: &mut Value) {
     match v {
         Value::String(s) => {

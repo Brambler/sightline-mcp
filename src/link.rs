@@ -3,15 +3,18 @@
 //!
 //! Every failure is a [`Refusal`] with a fixed message the add-on writes: no
 //! OS error text, no file paths, no bytes Sightline sent that couldn't be read.
-//! The token is read from the discovery file, sent in the hello, and never
-//! logged or returned.
+//! The token is read from the discovery file and never sent, logged or
+//! returned: the hello proves both ends know it (`sightline_remote::proof`),
+//! so a program listening on the port of a Sightline that crashed isn't
+//! believed.
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use sightline_remote::{
-    DISCOVERY_DIR, Discovery, Envelope, Guard, MAX_REQUEST, Outcome, PROTOCOL, Refusal,
+    Access, DISCOVERY_DIR, Discovery, Envelope, Guard, MAX_REQUEST, Outcome, PROTOCOL, Refusal,
     RefusalKind, Reply, Request, Response, TOKEN_HEX_LEN,
+    proof::{self, Side},
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -23,14 +26,24 @@ use crate::text::is_hex;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Waiting for the hello's reply.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Finding a Sightline and saying hello, whatever listens on the ports.
+const CONNECT_DEADLINE: Duration = Duration::from_secs(25);
+/// Largest hello reply. Until it proves itself, the other end can be anyone.
+const MAX_HELLO: usize = 8 * 1024;
 /// Writing a request. Sightline reads them off the Bevy thread at once.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Waiting for a reply: Sightline gives a taken job 180 s (a contact sheet
 /// renders many frames), plus up to 10 s before Bevy takes it.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(200);
-/// Sightline closes a client idle for 10 minutes. Reconnect a little before
-/// that, so an edit is never written to a connection that's being closed.
-const IDLE_RECONNECT: Duration = Duration::from_secs(9 * 60);
+/// Sightline takes one client at a time, and every assistant runs its own
+/// add-on. So the connection is let go this long after its last answer
+/// ([`Link::release`]) and the next request connects again: Sightline keeps
+/// the session and the user's permissions, the [`Link`] keeps the guard.
+pub const IDLE_RELEASE: Duration = Duration::from_secs(5);
+/// How long to wait for another assistant's add-on to let go: longer than
+/// [`IDLE_RELEASE`], plus the 100 ms Sightline takes to notice.
+const BUSY_PATIENCE: Duration = Duration::from_secs(8);
+const BUSY_WAIT: Duration = Duration::from_millis(200);
 /// Largest reply the add-on reads (a 16-frame contact sheet is a few MiB).
 pub const MAX_REPLY: usize = 64 * 1024 * 1024;
 /// Discovery files are a few hundred bytes; anything bigger isn't one.
@@ -40,13 +53,14 @@ pub const CLIENT_NAME: &str = "sightline-mcp";
 
 /// The fixed texts the add-on itself writes.
 pub mod msg {
-    pub const OFFLINE: &str = "Sightline isn't reachable. Start Sightline and turn on \"Allow add-ons to control Sightline\" (Settings > Add-ons), then try again.";
+    pub const OFFLINE: &str = "Sightline isn't reachable. Start Sightline and turn on \"Let add-ons connect\" (Settings > Add-ons).";
     pub const PROTOCOL: &str = "This Sightline speaks a different control protocol than this add-on. Update Sightline or sightline-mcp so they match.";
-    pub const BUSY_CLIENT: &str = "Another add-on is connected to Sightline. Disconnect it from Sightline's status bar, then try again.";
-    pub const MAYBE_DONE: &str = "The connection to Sightline was lost while it worked on this request, so it may or may not have been done. Call sightline_status before trying again.";
-    pub const BAD_REPLY: &str = "Sightline sent a reply this add-on couldn't read, so the request may or may not have been done. Call sightline_status before trying again.";
-    pub const TOO_LONG: &str =
-        "The request is longer than Sightline accepts (64 KiB). Send fewer keys at once.";
+    pub const BUSY_CLIENT: &str =
+        "Another assistant is using Sightline right now. Try again in a few seconds.";
+    pub const MAYBE_DONE: &str = "The connection to Sightline was lost while it worked on this request, so it may or may not have been done. Call sightline_status to see.";
+    pub const BAD_REPLY: &str = "Sightline sent a reply this add-on couldn't read, so the request may or may not have been done. Call sightline_status to see.";
+    pub const TOO_LONG: &str = "The request is longer than Sightline accepts (64 KiB). Send fewer changes or keys at once.";
+    pub const NO_GUARD: &str = "Call sightline_status first: this request names something in the project, which has to be seen before it is used.";
 }
 
 fn refusal(kind: RefusalKind, code: &str, message: &str) -> Refusal {
@@ -132,7 +146,7 @@ impl Conn {
         }
     }
 
-    async fn read_line(&mut self, wait: Duration) -> Result<Vec<u8>, Broken> {
+    async fn read_line(&mut self, wait: Duration, most: usize) -> Result<Vec<u8>, Broken> {
         let deadline = Instant::now() + wait;
         let mut scanned = 0;
         loop {
@@ -146,7 +160,7 @@ impl Conn {
                 return Ok(line);
             }
             scanned = self.buf.len();
-            if self.buf.len() > MAX_REPLY {
+            if self.buf.len() > most {
                 return Err(Broken::BadReply);
             }
             self.buf.reserve(64 * 1024);
@@ -171,20 +185,25 @@ impl Conn {
         }
     }
 
-    /// The connection is still usable: not idle too long, and Sightline
-    /// hasn't closed it or sent anything unasked.
+    /// The connection is still usable: Sightline hasn't closed it or sent
+    /// anything unasked.
     fn healthy(&self) -> bool {
-        if self.last_used.elapsed() >= IDLE_RECONNECT || !self.buf.is_empty() {
+        if !self.buf.is_empty() {
             return false;
         }
         let mut probe = [0u8; 1];
         matches!(self.stream.try_read(&mut probe), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
     }
 
-    async fn exchange(&mut self, envelope: &Envelope, wait: Duration) -> Result<Reply, Broken> {
+    async fn exchange(
+        &mut self,
+        envelope: &Envelope,
+        wait: Duration,
+        most: usize,
+    ) -> Result<Reply, Broken> {
         let line = serde_json::to_string(envelope).map_err(|_| Broken::Before)?;
         self.write_line(&line).await?;
-        let reply = self.read_line(wait).await?;
+        let reply = self.read_line(wait, most).await?;
         self.last_used = Instant::now();
         let reply: Reply = serde_json::from_slice(&reply).map_err(|_| Broken::BadReply)?;
         if reply.id != Some(envelope.id) {
@@ -199,17 +218,91 @@ impl Conn {
 pub struct Link {
     conn: Option<Conn>,
     next_id: u64,
+    /// The project as the model last saw it whole (a status) or changed it
+    /// itself. Sent with every request that needs a guard, so one decided on
+    /// an older project is refused as stale. A stale refusal doesn't move
+    /// it: only looking again does.
+    seen: Option<Guard>,
+    /// The last status said Sightline hasn't verified this program. It
+    /// checks at the hello, so the next status says hello again: the user
+    /// may have pinned the add-on meanwhile.
+    unverified: bool,
+    /// A status said Sightline had verified this program. A check that then
+    /// fails on a new connection (it has a few seconds, and the PC may be
+    /// busy) is asked for once more before the user hears of it.
+    verified: bool,
+}
+
+/// Sightline's answer.
+pub struct Answer {
+    pub response: Response,
+    /// The project isn't the one the model last saw whole.
+    pub changed: bool,
+}
+
+/// The guard a reply shows.
+fn guard_of(r: &Response) -> Option<&Guard> {
+    match r {
+        Response::Hello { .. } => None,
+        Response::Status(s) => Some(&s.guard),
+        Response::Moments(m) => Some(&m.guard),
+        Response::Review(r) => Some(&r.guard),
+        Response::Moved(m) => Some(&m.guard),
+        Response::Edited(e) => Some(&e.guard),
+        Response::Image(i) => Some(&i.guard),
+    }
+}
+
+/// Sightline answered as to a program it couldn't verify.
+fn not_verified(reply: &Reply) -> bool {
+    match &reply.result {
+        Outcome::Ok(Response::Status(s)) => !s.allowed.verified,
+        Outcome::Ok(_) => false,
+        Outcome::Err(r) => r.code == "unverified" || r.code == "check_failed",
+    }
 }
 
 impl Link {
+    /// Lets go of a connection not used for [`IDLE_RELEASE`].
+    pub fn release(&mut self) {
+        if self
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.last_used.elapsed() >= IDLE_RELEASE)
+        {
+            self.conn = None;
+        }
+    }
+
     fn id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
     }
 
-    /// Finds a Sightline and says hello, trying each discovery file newest
-    /// first. A file whose port refuses or whose token is refused is stale.
+    /// [`Link::try_connect`], again for a moment while another client seems to
+    /// be connected.
     async fn connect(&mut self) -> Result<Conn, Refusal> {
+        timeout(CONNECT_DEADLINE, self.connect_waiting())
+            .await
+            .unwrap_or_else(|_| Err(refusal(RefusalKind::Offline, "offline", msg::OFFLINE)))
+    }
+
+    async fn connect_waiting(&mut self) -> Result<Conn, Refusal> {
+        let started = Instant::now();
+        loop {
+            match self.try_connect().await {
+                Err(r) if r.kind == RefusalKind::Busy && started.elapsed() < BUSY_PATIENCE => {
+                    tokio::time::sleep(BUSY_WAIT).await;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// Finds a Sightline and says hello, trying each discovery file newest
+    /// first. A file whose port refuses, whose token is refused or whose
+    /// listener can't prove it knows the token is stale.
+    async fn try_connect(&mut self) -> Result<Conn, Refusal> {
         let mut busy = false;
         let mut protocol = false;
         for d in candidates() {
@@ -227,20 +320,29 @@ impl Link {
                 buf: Vec::new(),
                 last_used: Instant::now(),
             };
+            let Some(nonce) = proof::nonce() else {
+                continue;
+            };
             let hello = Envelope {
                 id: self.id(),
                 guard: None,
                 req: Request::Hello {
-                    token: d.token.clone(),
+                    proof: proof::sign(&d.token, Side::Client, &nonce),
+                    nonce: nonce.clone(),
                     protocol: PROTOCOL,
                     client: Some(CLIENT_NAME.into()),
                 },
             };
-            match conn.exchange(&hello, HELLO_TIMEOUT).await {
+            match conn.exchange(&hello, HELLO_TIMEOUT, MAX_HELLO).await {
                 Ok(Reply {
-                    result: Outcome::Ok(Response::Hello { protocol: p, .. }),
+                    result:
+                        Outcome::Ok(Response::Hello {
+                            protocol: p, proof, ..
+                        }),
                     ..
-                }) if p == PROTOCOL => return Ok(conn),
+                }) if p == PROTOCOL && proof::verify(&d.token, Side::Server, &nonce, &proof) => {
+                    return Ok(conn);
+                }
                 Ok(Reply {
                     result: Outcome::Err(r),
                     ..
@@ -263,14 +365,57 @@ impl Link {
 
     /// Sends one request and returns Sightline's answer.
     ///
-    /// A request that can't change anything is retried once on a fresh
-    /// connection if the old one broke. One that might have (an edit, a
-    /// movie request) never is: it comes back as `internal` /
-    /// `may_have_been_done`, so the model checks `status` first.
-    pub async fn call(&mut self, guard: Option<Guard>, req: Request) -> Result<Response, Refusal> {
-        let retry_safe =
-            !req.is_edit() && !matches!(req, Request::RecordMovie | Request::Hello { .. });
-        let mut envelope = Envelope { id: 0, guard, req };
+    /// Only a request that changes nothing ([`Access::Read`]) is sent again,
+    /// once, on a fresh connection if the old one broke. One that might
+    /// have been done comes back as `internal` / `may_have_been_done`, and
+    /// the project has to be looked at again.
+    pub async fn call(&mut self, req: Request) -> Result<Answer, Refusal> {
+        let guard = if req.needs_guard() {
+            let Some(g) = self.seen.clone() else {
+                return Err(refusal(RefusalKind::Stale, "no_guard", msg::NO_GUARD));
+            };
+            Some(g)
+        } else {
+            None
+        };
+        let status = matches!(req, Request::Status { .. });
+        if status && std::mem::take(&mut self.unverified) {
+            self.conn = None;
+        }
+        let retry_safe = req.access() == Access::Read;
+        let result = self
+            .exchange(Envelope { id: 0, guard, req }, retry_safe)
+            .await;
+        match result {
+            Ok(response) => {
+                let changed = match (guard_of(&response), &response) {
+                    (Some(g), Response::Status(_) | Response::Edited(_)) => {
+                        self.seen = Some(g.clone());
+                        false
+                    }
+                    (Some(g), _) => self.seen.as_ref().is_some_and(|s| s != g),
+                    (None, _) => false,
+                };
+                if let Response::Status(s) = &response {
+                    self.unverified = !s.allowed.verified;
+                    self.verified = s.allowed.verified;
+                }
+                Ok(Answer { response, changed })
+            }
+            Err(r) => {
+                if r.code == "may_have_been_done" {
+                    self.seen = None;
+                }
+                Err(r)
+            }
+        }
+    }
+
+    async fn exchange(
+        &mut self,
+        mut envelope: Envelope,
+        retry_safe: bool,
+    ) -> Result<Response, Refusal> {
         envelope.id = self.id();
         let len = serde_json::to_string(&envelope)
             .map(|s| s.len())
@@ -289,7 +434,11 @@ impl Link {
                 None => self.connect().await?,
             };
             envelope.id = self.id();
-            match conn.exchange(&envelope, REPLY_TIMEOUT).await {
+            match conn.exchange(&envelope, REPLY_TIMEOUT, MAX_REPLY).await {
+                // Nothing was done: ask on a connection that is checked again.
+                Ok(reply) if self.verified && attempt == 1 && not_verified(&reply) => {
+                    self.verified = false;
+                }
                 Ok(reply) => {
                     self.conn = Some(conn);
                     return match reply.result {
