@@ -96,6 +96,7 @@ fn png() -> wire::Image {
         height: 2,
         guard: guard(),
         camera: wire::CameraSpec::Free,
+        draft: false,
         ticks: vec![100.0],
         caption: "Free camera at tick 100".into(),
     }
@@ -109,10 +110,11 @@ fn view() -> wire::ViewInfo {
     }
 }
 
-fn review(item: wire::Item, pending: bool) -> wire::Review {
+fn review(item: Option<wire::Item>, pending: bool) -> wire::Review {
     wire::Review {
         guard: guard(),
         item,
+        draft: item.is_none(),
         start: 100,
         end: 200,
         seconds: 1.5625,
@@ -224,6 +226,19 @@ fn answer(env: &Envelope, nth: usize) -> Reply {
             single_kills: vec![],
             ask: Some("Which one?".into()),
             weapons: vec![],
+        })),
+        Request::Track(_) => ok(Response::Track(wire::Track {
+            guard: guard(),
+            from: 1,
+            to: 2,
+            columns: vec!["tick".into()],
+            players: vec![wire::PlayerTrack {
+                player: 0,
+                team: None,
+                rows: vec![[1, 2, 3, 4, 5, 6]],
+            }],
+            kills: vec![],
+            precision: "close".into(),
         })),
         Request::Review { item, .. } => ok(Response::Review(Box::new(review(*item, nth == 0)))),
         Request::Picture { .. } => ok(Response::Image(png())),
@@ -566,7 +581,7 @@ fn drives_a_fake_sightline() {
 
     let list = mcp.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9, "{list}");
+    assert_eq!(tools.len(), 10, "{list}");
     let text = list.to_string();
     for word in [
         "\"token\"",
@@ -631,6 +646,12 @@ fn drives_a_fake_sightline() {
             json!({"player": 0, "weapon": "awp"}),
             vec!["moments"],
         ),
+        ("sightline_track", json!({"moment": 0}), vec!["track"]),
+        (
+            "sightline_track",
+            json!({"from": 1, "to": 2}),
+            vec!["track"],
+        ),
         (
             "sightline_go_to",
             json!({"round": 3, "seconds": 2.5}),
@@ -693,10 +714,35 @@ fn drives_a_fake_sightline() {
     );
     assert_eq!(r["content"][0]["type"], "text", "{r}");
 
+    // A draft goes along with both, and nothing is edited.
+    let draft = json!([{"do": "shot_new", "moment": 0, "follow": {"framing": "chase"}}]);
+    let before = kinds(&seen).len();
+    let r = mcp.call("sightline_review", json!({"draft": draft}));
+    assert_eq!(r["structuredContent"]["draft"], true, "{r}");
+    assert_eq!(kinds(&seen)[before..], ["review", "picture"]);
+    mcp.call("sightline_look", json!({"draft": draft}));
+    for e in &seen.lock().unwrap()[before..] {
+        match &e.req {
+            Request::Review {
+                draft, item: None, ..
+            } => assert_eq!(draft.len(), 1),
+            Request::Picture {
+                draft,
+                camera: wire::CameraSpec::Current,
+                frames,
+                ..
+            } => {
+                assert_eq!(draft.len(), 1);
+                assert_ne!(*frames, wire::Frames::Playhead);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     // Pictures come back as image content, base64 kept out of the text.
     let r = mcp.call(
         "sightline_look",
-        json!({"camera": {"kind": "free"}, "frames": {"kind": "spread", "count": 4}}),
+        json!({"camera": {"kind": "free"}, "count": 4}),
     );
     let content = r["content"].as_array().unwrap();
     assert_eq!(content[0]["type"], "image", "{r}");

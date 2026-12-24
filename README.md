@@ -19,7 +19,7 @@ It reads no demos, writes no files, saves nothing and never starts CS2.
    The program is `target\release\sightline-mcp.exe`.
 2. In Sightline, open **Settings > Add-ons** and tick **Let add-ons connect**.
    Any add-on on this computer can now look: read the open project and the
-   demo, check shots and take pictures. It can't move or change anything,
+   demo (where players are and look, by number), check shots and take pictures. It can't move or change anything,
    players are numbered, and names you typed for paths, shots and folders are
    hidden.
 3. To let it do more, choose **Browse…**, pick `sightline-mcp.exe`, choose
@@ -69,6 +69,7 @@ check that the final kill stays visible.*
 |---|---|---|
 | `sightline_status` | What is loaded, what is allowed, and what to fix, each with its next step | look |
 | `sightline_moments` | Searches plays by player, round, weapon, kind, kills or near the playhead; says when to ask you | look |
+| `sightline_track` | Where players go and look over a whole play, in one reply | look |
 | `sightline_look` | A picture through any camera: one frame, or up to 16 on a sheet | look |
 | `sightline_review` | Measures a path or shot (who is in frame, how large, walls, smoke, abrupt moves, each kill) and shows its frames | look |
 | `sightline_go_to` | Moves your playhead and chooses what your view looks through | move |
@@ -76,6 +77,12 @@ check that the final kill stays visible.*
 | `sightline_edit` | A list of changes to paths, keys and shots: all or none, one undo step | change |
 | `sightline_delete` | Deletes a path, a shot or some keys | change |
 | `sightline_undo` | Undoes (or redoes) its own last change, never yours | change |
+
+It can try a camera before adding it: `sightline_review` and `sightline_look`
+take a `draft`, a list of changes they measure and show without making them.
+You see a draft in the chat's pictures, not in Sightline. It is never in your
+project, its undo steps or its file, so trying needs no permission; adding it is
+one ordinary change.
 
 Pictures are Sightline's own 3D recreation. The gun, sky, fog and colour grade
 show only in a CS2 recording, and the HUD is an approximation. Objects that CS2

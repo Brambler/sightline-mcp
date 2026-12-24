@@ -246,6 +246,7 @@ fn guard_of(r: &Response) -> Option<&Guard> {
         Response::Hello { .. } => None,
         Response::Status(s) => Some(&s.guard),
         Response::Moments(m) => Some(&m.guard),
+        Response::Track(t) => Some(&t.guard),
         Response::Review(r) => Some(&r.guard),
         Response::Moved(m) => Some(&m.guard),
         Response::Edited(e) => Some(&e.guard),

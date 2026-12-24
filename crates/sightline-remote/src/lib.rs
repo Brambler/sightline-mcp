@@ -74,6 +74,15 @@
 //! at all, as one undo step. [`Request::Undo`] undoes the last step only if
 //! an add-on made it; the user's own changes are never undone from here.
 //!
+//! # Drafts
+//!
+//! A [`Request::Review`] or [`Request::Picture`] may carry a `draft`: a list
+//! of changes as an edit takes them, without deletes. Sightline works them out
+//! with an edit's code and limits on a copy, answers about that copy and
+//! drops it. The project, its undo list and its unsaved mark never see it, so
+//! looking at a draft needs no permission to change anything. Nothing is kept:
+//! each request brings its own draft, and an edit with the same list adds it.
+//!
 //! # Units
 //!
 //! Positions are Source units in the demo's world space. Angles are
@@ -114,7 +123,9 @@ pub mod proof;
 pub const PROTOCOL: u32 = 2;
 
 /// What this version can do beyond `status`, sent in the hello.
-pub const FEATURES: [&str; 6] = ["steer", "edit", "shots", "moments", "pictures", "review"];
+pub const FEATURES: [&str; 8] = [
+    "steer", "edit", "shots", "moments", "pictures", "review", "track", "drafts",
+];
 
 /// Longest request line, in bytes, including its newline.
 pub const MAX_REQUEST: usize = 64 * 1024;
@@ -174,6 +185,11 @@ pub const MAX_PATH_MINUTES: f64 = 30.0;
 
 /// Most moments one search returns.
 pub const MAX_MOMENTS: u32 = 50;
+
+/// Longest stretch one [`Request::Track`] covers, in seconds, and the most
+/// rows in its reply, all players together.
+pub const MAX_TRACK_SECONDS: u32 = 60;
+pub const MAX_TRACK_ROWS: usize = 500;
 
 /// Longest path or shot name Sightline accepts, in characters.
 pub const MAX_ITEM_NAME_CHARS: usize = 64;
@@ -289,12 +305,21 @@ pub enum Request {
     },
     /// Search the demo's plays, best first.
     Moments(MomentSearch),
+    /// Where players go and look over a stretch of the demo, without moving
+    /// the user's playhead.
+    Track(TrackAsk),
     /// Measure a shot or a path: what is in frame, walls, camera motion.
     Review {
-        item: Item,
+        /// Default with a draft: what the draft changes last.
+        #[serde(default)]
+        item: Option<Item>,
         /// The player it should show (default: a shot's own player).
         #[serde(default)]
         subject: Option<u16>,
+        /// Measure as if these changes were made (see Drafts in the crate
+        /// docs).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        draft: Vec<Change>,
     },
     /// A PNG of what a camera sees: Sightline's 3D recreation at the
     /// render's shape. The playhead and playback are put back afterwards.
@@ -311,6 +336,10 @@ pub enum Request {
         /// for several; most [`MAX_PICTURE_WIDTH`] and [`MAX_SHEET_WIDTH`]).
         #[serde(default)]
         width: Option<u32>,
+        /// Draw as if these changes were made; the current camera is then
+        /// what the draft changes last.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        draft: Vec<Change>,
     },
     /// Move the playhead: to `tick`; or to round `round`'s live start plus
     /// `seconds` (default 0); or to `seconds` from the demo's first tick.
@@ -385,6 +414,22 @@ pub struct MomentSearch {
     pub near_seconds: Option<f64>,
     /// Most returned (default 10, most 50).
     pub limit: Option<u32>,
+}
+
+/// Whose movement to read, and when: a `moment`, or `from` and `to`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields, default)]
+pub struct TrackAsk {
+    /// A play's number from the moments search: its ticks, its player and
+    /// their victims, unless you give others.
+    pub moment: Option<u32>,
+    /// First tick (default: the moment's).
+    pub from: Option<i64>,
+    /// Last tick (default: the moment's).
+    pub to: Option<i64>,
+    /// Players by index (default: the moment's, or everyone alive).
+    pub players: Vec<u16>,
 }
 
 /// Why a play stands out.
@@ -879,6 +924,7 @@ impl Refusal {
                 "Call players by number and team, and paths and shots by id. If names matter, ask the user to tick \"Share player identities\" for this add-on in Settings > Add-ons."
             }
             "occupied" => "Use another tick, or say to replace the key that is there.",
+            "outside_draft" => "Ask for ticks inside the draft, or leave the ticks out.",
             "outside_demo" => "Use a tick between the demo's first and last tick (see status).",
             "not_alive" => "Pick a tick when that player is alive, or another player.",
             "bot" => "Pick a player who isn't a bot, or make a camera path instead.",
@@ -910,6 +956,7 @@ impl Refusal {
                 "Reviews and pictures at the playhead work meanwhile. For more, ask the user to choose Close CS2 in Sightline's toolbar."
             }
             "too_big" => "Delete paths or shots that aren't needed any more, or ask the user to.",
+            "stretch" => "Ask for a shorter stretch (from and to) or fewer players.",
             "render_size" => "Ask the user to pick another size in Sightline's Render workspace.",
             "may_have_been_done" => "Ask for status first, then decide whether to do it again.",
             "another_client" => {
@@ -960,6 +1007,7 @@ pub enum Response {
     },
     Status(Box<Status>),
     Moments(Moments),
+    Track(Track),
     Review(Box<Review>),
     /// After a seek, a camera change or a view change.
     Moved(Moved),
@@ -1122,7 +1170,8 @@ pub struct ShotInfo {
     pub player: Option<u16>,
     pub start: i64,
     pub end: i64,
-    /// The ticks it may cover: the player's life, or on to their body.
+    /// The ticks it may cover: the player's life, or on to their body. A
+    /// status has it only with `detail`.
     pub limits: Option<[i64; 2]>,
     /// `None`: the player's own field of view.
     pub fov: Option<f64>,
@@ -1219,13 +1268,42 @@ pub struct KillInfo {
     pub headshot: bool,
 }
 
+/// What [`Request::Track`] read, from the demo itself.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Track {
+    pub guard: Guard,
+    pub from: i64,
+    pub to: i64,
+    /// What a row's numbers are: tick, the eyes' x, y and z, pitch, yaw (which
+    /// counts on past 180 or -180 instead of jumping).
+    pub columns: Vec<String>,
+    /// One for each life a player has in the stretch, and another when they
+    /// change sides.
+    pub players: Vec<PlayerTrack>,
+    /// The kills in the stretch these players made or died in.
+    pub kills: Vec<KillInfo>,
+    /// How far a player may be off the straight line between two rows.
+    pub precision: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PlayerTrack {
+    pub player: u16,
+    pub team: Option<Team>,
+    pub rows: Vec<[i64; 6]>,
+}
+
 /// What [`Request::Review`] measured. Positions come from the demo, the
 /// camera is the one Sightline previews; see `estimated` and `not_checked`
 /// for what that can't tell.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Review {
     pub guard: Guard,
-    pub item: Item,
+    /// `None` for a draft's new path or shot, which has no number yet.
+    pub item: Option<Item>,
+    /// It was of a draft: nothing of it is in the project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
     pub start: i64,
     pub end: i64,
     pub seconds: f64,
@@ -1390,6 +1468,9 @@ pub struct Image {
     pub guard: Guard,
     /// The camera it looks through, as asked.
     pub camera: CameraSpec,
+    /// It is of a draft: nothing of it is in the project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
     /// The tick of each frame, in order, also written under each when there
     /// are several. Every frame was drawn at its tick; a frame that
     /// couldn't be is refused, never shown from an older draw.
@@ -1423,6 +1504,7 @@ impl Request {
             Self::Hello { .. } => "hello",
             Self::Status { .. } => "status",
             Self::Moments(_) => "moments",
+            Self::Track(_) => "track",
             Self::Review { .. } => "review",
             Self::Picture { .. } => "picture",
             Self::Seek { .. } => "seek",
@@ -1442,6 +1524,7 @@ impl Request {
             Self::Hello { .. }
             | Self::Status { .. }
             | Self::Moments(_)
+            | Self::Track(_)
             | Self::Review { .. }
             | Self::Picture { .. } => Access::Read,
             Self::Seek { .. } | Self::Camera { .. } | Self::View { .. } => Access::Steer,
@@ -1460,9 +1543,12 @@ impl Request {
         match self {
             Self::Hello { .. } | Self::Status { .. } | Self::Seek { .. } => false,
             Self::Moments(m) => m.player.is_some(),
+            Self::Track(t) => t.moment.is_some() || !t.players.is_empty(),
             Self::Camera { look_at, .. } => matches!(look_at, Some(Target::Player(_))),
             Self::View { show } => *show != Show::Free,
-            Self::Picture { camera, .. } => !matches!(camera, CameraSpec::Free),
+            Self::Picture { camera, draft, .. } => {
+                !matches!(camera, CameraSpec::Free) || !draft.is_empty()
+            }
             // Every edit, and anything added later until it's decided.
             _ => true,
         }
@@ -1549,8 +1635,33 @@ mod tests {
             true,
         ),
         (
+            r#"{"cmd":"track","from":600,"to":900}"#,
+            "track",
+            Access::Read,
+            false,
+        ),
+        (r#"{"cmd":"track","moment":0}"#, "track", Access::Read, true),
+        (
+            r#"{"cmd":"track","from":1,"to":2,"players":[3]}"#,
+            "track",
+            Access::Read,
+            true,
+        ),
+        (
             r#"{"cmd":"review","item":{"shot":2}}"#,
             "review",
+            Access::Read,
+            true,
+        ),
+        (
+            r#"{"cmd":"review","draft":[{"do":"shot_new","moment":0}]}"#,
+            "review",
+            Access::Read,
+            true,
+        ),
+        (
+            r#"{"cmd":"picture","camera":{"kind":"free"},"draft":[{"do":"path_new"}]}"#,
+            "picture",
             Access::Read,
             true,
         ),
@@ -1778,6 +1889,7 @@ mod tests {
                     height: 1,
                     guard: guard(3),
                     camera: CameraSpec::Key { path: 1, key: 64 },
+                    draft: true,
                     ticks: vec![64.0, 128.5],
                     caption: "free camera".into(),
                 }),
