@@ -1,61 +1,63 @@
-# sightline-mcp
+# Sightline Assistant
 
-An MCP server (stdio) that lets an assistant such as Claude Code see and steer
-a **running** [Sightline](https://github.com/Brambler/sightline), the CS2 demo
-camera planner: find a play, build a camera for it, look at it, improve it and
-undo it, while you watch. It is a separate program and only talks to a
-Sightline on the same computer (`127.0.0.1`).
+A [Sightline](https://github.com/Brambler/sightline) add-on that lets an
+assistant on your PC, such as Claude Code, ChatGPT or Codex, see and steer the
+**running** Sightline: find a play, build a camera for it, look at it, improve it
+and undo it, while you watch. Its program, `sightline-mcp.exe`, is an MCP server
+on stdio. It only talks to a Sightline on the same computer (`127.0.0.1`).
 
-It reads no demos, writes no files, saves nothing and never starts CS2.
+It reads no demos, saves nothing in your projects and never starts CS2.
 
 ## Set up
 
-1. Build it (Rust 1.97.1 or newer), in this folder:
-
-   ```powershell
-   cargo build --locked --release
-   ```
-
-   The program is `target\release\sightline-mcp.exe`.
-2. In Sightline, open **Settings > Add-ons** and tick **Let add-ons connect**.
-   Any add-on on this computer can now look: read the open project and the
-   demo (where players are and look, by number), check shots and take pictures. It can't move or change anything,
-   players are numbered, and names you typed for paths, shots and folders are
-   hidden.
-3. To let it do more, choose **Browse…**, pick `sightline-mcp.exe`, choose
-   **Pin**, and tick what it may do:
+1. In Sightline, open **Settings > Add-ons** and install **Sightline Assistant**.
+2. Its card has a row for each assistant found on this PC. Choose **Set up**,
+   then close that app and open it again.
+   - **Claude Code and Claude's Code tab** share one list, and so do **ChatGPT
+     and Codex**. Claude's Chat tab has another one, which isn't covered.
+   - If the assistant already has an entry called `sightline` that starts
+     another program, the row shows which, and **Use this one** replaces it.
+3. The assistant can now look: read the open project and the demo (where players
+   are and look, by number), check shots and take pictures. To let it do more,
+   switch it on in the same card:
    - **Move the playhead and the camera**: take you to a moment, show you a shot.
    - **Change paths and shots**: each edit is one undo step.
-   - **Share player identities**: player names, SteamIDs and the names you typed
-     for paths, shots and folders. The assistant's provider sees whatever is
+   - **See player names**: also SteamIDs, and the names you typed for paths,
+     shots and folders. The assistant's provider sees whatever is
      shared.
-4. Register it, e.g. with Claude Code:
 
-   ```powershell
-   claude mcp add --transport stdio --scope user sightline -- C:\path\to\sightline-mcp.exe
-   ```
+When the assistant needs something that is off, it tells you which one, and
+Sightline shows it too. Switching one off applies at once.
 
-   or, for the ChatGPT app, Codex CLI and the Codex IDE extension:
+**After an update,** close the apps that use it and open them again: they still
+run the older copy, and Sightline doesn't let that one in. Your switches stay as
+they were.
 
-   ```powershell
-   codex mcp add sightline -- C:\path\to\sightline-mcp.exe
-   ```
+**Removing the add-on** in Sightline also takes its entry out of the assistants'
+settings.
 
-Everything starts off. When the assistant needs something that is off, it tells
-you which one, and Sightline shows it too. Switching one off applies at once.
+An entry called `sightline` in a project's own settings hides yours while you
+work in that project. Sightline can't see that.
 
-Pin only this program, never a shell or an interpreter.
+### What it changes
 
-### Updating the add-on
+Set up runs the assistants' own commands and writes into none of their files
+itself:
 
-1. Close the apps that use it. Windows won't replace a program while it runs.
-   (You can also rename the old file, put the new one in its place and restart
-   the apps later; until then they keep using the old one.)
-2. Put the new `sightline-mcp.exe` at the same path. The apps' settings stay as
-   they are.
-3. In Sightline's **Settings > Add-ons**, choose **Re-pin**. Sightline checks
-   that the file is the one you pinned, so until then the new file can only look.
-   After it, it has the permissions you gave before, never more.
+```powershell
+claude mcp add --transport stdio --scope user sightline -- <this program>
+codex mcp add sightline -- <this program>
+```
+
+It only ever touches your own entry called `sightline`. It keeps a note of where
+it did so (`setup.json` in the add-on's data folder), and Remove takes out only
+entries that start this program. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are
+followed where they are set, and the row then names the folder.
+
+**Use this one** replaces another entry called `sightline`. Until the new one is
+there, the old one is kept in `setup.json` too, with any key it holds. If the
+replacement fails, the old entry is put back; where that isn't possible, the row
+says where the copy is.
 
 To let it find "my" plays, right-click yourself in Sightline's Match tab and
 choose **This is me**.
@@ -103,12 +105,13 @@ connection broke: it is never sent twice.
 
 The threat model is `docs/research.md` §28.5 in the Sightline repository.
 
-- Off by default. Loopback only, with a new random token each time, which the
+- Loopback only, with a new random token each time Sightline listens, which the
   add-on reads from `%LOCALAPPDATA%\Sightline\remote`. The token is never
   logged, returned or put in a tool's inputs.
-- Permissions belong to the program file (path, size and SHA-256) that Sightline
-  finds at the other end of the connection, not to a name it claims. This
-  doesn't protect against malware already running as you.
+- Sightline finds out which program is at the other end of the connection and
+  lets in only the one it installed (path, size and SHA-256), started after that
+  install. It goes by that, not by a name the program claims, and anything else
+  gets nothing. This doesn't protect against malware already running as you.
 - No tool takes a file path, a folder, a port or a secret, and unknown inputs
   are refused. Replies carry no file paths.
 - Names from the demo or the project are cleaned of control and
@@ -126,13 +129,19 @@ The threat model is `docs/research.md` §28.5 in the Sightline repository.
 - Reviews use player positions as simple boxes; every review lists what it
   measured, estimated and didn't check.
 
-## Test
+## Build and test
+
+Rust 1.97.1 or newer, and Python 3 to pack it:
 
 ```powershell
 cargo test --locked
+cargo build --locked --release
+python -I pack.py target\release\sightline-mcp.exe sightline-assistant-0.2.0.sightline-addon.zip
 ```
 
-The tests drive the real program over stdio against a fake Sightline.
+The tests drive the real program over stdio against a fake Sightline, and its
+setup against stand-ins for the assistants' commands, in folders of their own.
+They never touch the settings on your PC.
 
 ## Sources
 

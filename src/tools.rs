@@ -169,18 +169,6 @@ fn brief(v: &mut Value) {
 /// Each thing the user hasn't allowed, with the refusal code whose next step
 /// names the switch.
 fn switched_off(a: &wire::Allowed) -> Vec<(&'static str, &'static str)> {
-    if a.unsure {
-        return vec![(
-            "Sightline couldn't check which program this add-on is, so for now it can only look.",
-            "check_failed",
-        )];
-    }
-    if !a.verified {
-        return vec![(
-            "Sightline doesn't know this add-on's program, so it can only look.",
-            "unverified",
-        )];
-    }
     [
         (
             a.edit,
@@ -319,6 +307,11 @@ fn with_pictures(meta: Value, pngs: Vec<String>) -> CallToolResult {
 }
 
 impl Sightline {
+    /// Which app runs this add-on, for "Restart …".
+    pub async fn used_from(&self, app: Option<String>) {
+        self.link.lock().await.app = app;
+    }
+
     async fn call(&self, req: Request) -> Result<Answer, Refusal> {
         let answer = self.link.lock().await.call(req).await;
         let link = Arc::downgrade(&self.link);
@@ -668,34 +661,21 @@ mod tests {
     /// Everything that is off is listed with its switch and page.
     #[test]
     fn status_says_which_switches_are_off() {
-        let allowed = |verified, names, steer, edit| wire::Allowed {
-            verified,
-            unsure: false,
-            names,
-            steer,
-            edit,
-        };
+        let allowed = |names, steer, edit| wire::Allowed { names, steer, edit };
         let next = |a: wire::Allowed| -> Vec<&'static str> {
             switched_off(&a)
                 .into_iter()
                 .map(|(_, code)| Refusal::coded(RefusalKind::Refused, code, "").next_step())
                 .collect()
         };
-        let fresh = next(allowed(true, false, false, false));
+        let fresh = next(allowed(false, false, false));
         let switches = [wire::switch::EDIT, wire::switch::STEER, wire::switch::NAMES];
         assert_eq!(fresh.len(), 3);
         for (text, name) in fresh.iter().zip(switches) {
             assert!(text.contains(name) && text.contains(wire::switch::PAGE));
         }
-        assert_eq!(next(allowed(true, true, true, false)).len(), 1);
-        assert!(next(allowed(true, true, true, true)).is_empty());
-        assert_eq!(next(allowed(false, false, false, false)).len(), 1);
-        // A check that failed isn't the user's to fix.
-        let unsure = wire::Allowed {
-            unsure: true,
-            ..allowed(false, false, false, false)
-        };
-        assert!(!next(unsure)[0].contains("pin"));
+        assert_eq!(next(allowed(true, true, false)).len(), 1);
+        assert!(next(allowed(true, true, true)).is_empty());
     }
 
     #[test]

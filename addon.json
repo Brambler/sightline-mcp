@@ -1,0 +1,12 @@
+{
+  "format": "sightline-addon",
+  "manifest": 1,
+  "id": "sightline-assistant",
+  "name": "Sightline Assistant",
+  "publisher": "Sightline",
+  "version": "0.2.0",
+  "about": "Lets Claude or ChatGPT on this PC look at the open demo with you and, if you allow it, build cameras.",
+  "program": "sightline-mcp.exe",
+  "uses": { "setup": 1, "live": 2 },
+  "live": { "asks": ["move", "edit", "names"] }
+}

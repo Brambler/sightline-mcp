@@ -53,18 +53,92 @@ pub const CLIENT_NAME: &str = "sightline-mcp";
 
 /// The fixed texts the add-on itself writes.
 pub mod msg {
-    pub const OFFLINE: &str = "Sightline isn't reachable. Start Sightline and turn on \"Let add-ons connect\" (Settings > Add-ons).";
+    pub const OFFLINE: &str = "Sightline isn't reachable. Either it isn't open, or this add-on is off in Sightline or needs attention there: see Settings > Add-ons.";
     pub const PROTOCOL: &str = "This Sightline speaks a different control protocol than this add-on. Update Sightline or sightline-mcp so they match.";
     pub const BUSY_CLIENT: &str =
         "Another assistant is using Sightline right now. Try again in a few seconds.";
     pub const MAYBE_DONE: &str = "The connection to Sightline was lost while it worked on this request, so it may or may not have been done. Call sightline_status to see.";
     pub const BAD_REPLY: &str = "Sightline sent a reply this add-on couldn't read, so the request may or may not have been done. Call sightline_status to see.";
     pub const TOO_LONG: &str = "The request is longer than Sightline accepts (64 KiB). Send fewer changes or keys at once.";
+    pub const OLD_COPY_RUNS: &str = "An older copy of this add-on is still running, so Sightline lets none in. Close every app that uses it, then open this one again.";
+    pub const RESTART_UNNAMED: &str = "Restart the app you're using this from.";
+    pub const CHANGED: &str =
+        "This add-on's program was changed. Choose Repair in Sightline, under Settings > Add-ons.";
+    pub const NOT_INSTALLED: &str = "Sightline doesn't know this copy of the add-on. Install it or switch it on under Settings > Add-ons, or see there what it needs. Then set up this app there.";
+    pub const NOT_CHECKED: &str = "Sightline couldn't check this add-on. Try again. If that doesn't help and this app runs as administrator, start it normally.";
     pub const NO_GUARD: &str = "Call sightline_status first: this request names something in the project, which has to be seen before it is used.";
 }
 
 fn refusal(kind: RefusalKind, code: &str, message: &str) -> Refusal {
     Refusal::coded(kind, code, message)
+}
+
+/// Why Sightline lets this program do nothing at all, in the order they are
+/// told when several Sightlines answer: the first is the most the user can do
+/// something about.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Shut {
+    OldCopyRuns,
+    RestartNeeded,
+    Changed,
+    NotChecked,
+    NotInstalled,
+}
+
+impl Shut {
+    /// By the code alone. The message a refusal came with is never shown: at
+    /// the hello nothing proves yet that Sightline wrote it.
+    fn of(r: &Refusal) -> Option<Self> {
+        Some(match (r.kind, r.code.as_str()) {
+            (RefusalKind::Unauthorized, "old_copy_runs") => Self::OldCopyRuns,
+            (RefusalKind::Unauthorized, "restart_needed") => Self::RestartNeeded,
+            (RefusalKind::Unauthorized, "changed") => Self::Changed,
+            (RefusalKind::Unauthorized, "not_installed") => Self::NotInstalled,
+            (RefusalKind::Internal, "not_checked") => Self::NotChecked,
+            _ => return None,
+        })
+    }
+
+    /// In the add-on's own words; `app` is the one that runs it.
+    fn told(self, app: Option<&str>) -> Refusal {
+        let shut = |code, message: &str| refusal(RefusalKind::Unauthorized, code, message);
+        match self {
+            Self::OldCopyRuns => shut("old_copy_runs", msg::OLD_COPY_RUNS),
+            Self::RestartNeeded => match app {
+                Some(app) => shut(
+                    "restart_needed",
+                    &format!("Restart {app} to finish the update."),
+                ),
+                None => shut("restart_needed", msg::RESTART_UNNAMED),
+            },
+            Self::Changed => shut("changed", msg::CHANGED),
+            Self::NotInstalled => shut("not_installed", msg::NOT_INSTALLED),
+            Self::NotChecked => refusal(RefusalKind::Internal, "not_checked", msg::NOT_CHECKED),
+        }
+    }
+}
+
+/// What to call the app that runs this add-on, from the name and title it
+/// gave: something a person would recognise, or nothing.
+pub fn app_name(name: &str, title: Option<&str>) -> Option<String> {
+    if name.starts_with("claude-code") {
+        return Some("Claude Code".into());
+    }
+    // ChatGPT's app and Codex run the same client.
+    if name.starts_with("codex") {
+        return Some("ChatGPT or Codex".into());
+    }
+    let plain = |s: &&str| {
+        s.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && s.len() <= 40
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || " .-_+()".contains(c))
+    };
+    title
+        .map(str::trim)
+        .filter(plain)
+        .or(Some(name.trim()).filter(plain))
+        .map(Into::into)
 }
 
 /// Where discovery files live: `%LOCALAPPDATA%\Sightline\remote`.
@@ -223,14 +297,8 @@ pub struct Link {
     /// an older project is refused as stale. A stale refusal doesn't move
     /// it: only looking again does.
     seen: Option<Guard>,
-    /// The last status said Sightline hasn't verified this program. It
-    /// checks at the hello, so the next status says hello again: the user
-    /// may have pinned the add-on meanwhile.
-    unverified: bool,
-    /// A status said Sightline had verified this program. A check that then
-    /// fails on a new connection (it has a few seconds, and the PC may be
-    /// busy) is asked for once more before the user hears of it.
-    verified: bool,
+    /// The app that runs this add-on ([`app_name`]).
+    pub app: Option<String>,
 }
 
 /// Sightline's answer.
@@ -251,15 +319,6 @@ fn guard_of(r: &Response) -> Option<&Guard> {
         Response::Moved(m) => Some(&m.guard),
         Response::Edited(e) => Some(&e.guard),
         Response::Image(i) => Some(&i.guard),
-    }
-}
-
-/// Sightline answered as to a program it couldn't verify.
-fn not_verified(reply: &Reply) -> bool {
-    match &reply.result {
-        Outcome::Ok(Response::Status(s)) => !s.allowed.verified,
-        Outcome::Ok(_) => false,
-        Outcome::Err(r) => r.code == "unverified" || r.code == "check_failed",
     }
 }
 
@@ -306,6 +365,7 @@ impl Link {
     async fn try_connect(&mut self) -> Result<Conn, Refusal> {
         let mut busy = false;
         let mut protocol = false;
+        let mut shut: Option<Shut> = None;
         for d in candidates() {
             if d.protocol != PROTOCOL {
                 protocol = true;
@@ -350,13 +410,15 @@ impl Link {
                 }) => match r.kind {
                     RefusalKind::Busy => busy = true,
                     RefusalKind::Protocol => protocol = true,
-                    _ => {}
+                    _ => shut = shut.into_iter().chain(Shut::of(&r)).min(),
                 },
                 _ => {}
             }
         }
         Err(if busy {
             refusal(RefusalKind::Busy, "another_client", msg::BUSY_CLIENT)
+        } else if let Some(shut) = shut {
+            shut.told(self.app.as_deref())
         } else if protocol {
             refusal(RefusalKind::Protocol, "protocol", msg::PROTOCOL)
         } else {
@@ -379,10 +441,6 @@ impl Link {
         } else {
             None
         };
-        let status = matches!(req, Request::Status { .. });
-        if status && std::mem::take(&mut self.unverified) {
-            self.conn = None;
-        }
         let retry_safe = req.access() == Access::Read;
         let result = self
             .exchange(Envelope { id: 0, guard, req }, retry_safe)
@@ -397,10 +455,6 @@ impl Link {
                     (Some(g), _) => self.seen.as_ref().is_some_and(|s| s != g),
                     (None, _) => false,
                 };
-                if let Response::Status(s) = &response {
-                    self.unverified = !s.allowed.verified;
-                    self.verified = s.allowed.verified;
-                }
                 Ok(Answer { response, changed })
             }
             Err(r) => {
@@ -436,15 +490,21 @@ impl Link {
             };
             envelope.id = self.id();
             match conn.exchange(&envelope, REPLY_TIMEOUT, MAX_REPLY).await {
-                // Nothing was done: ask on a connection that is checked again.
-                Ok(reply) if self.verified && attempt == 1 && not_verified(&reply) => {
-                    self.verified = false;
-                }
                 Ok(reply) => {
-                    self.conn = Some(conn);
                     return match reply.result {
-                        Outcome::Ok(r) => Ok(r),
-                        Outcome::Err(r) => Err(r),
+                        Outcome::Ok(r) => {
+                            self.conn = Some(conn);
+                            Ok(r)
+                        }
+                        // Shut out since the hello: Sightline closes the
+                        // connection, and nothing was done.
+                        Outcome::Err(r) if let Some(shut) = Shut::of(&r) => {
+                            Err(shut.told(self.app.as_deref()))
+                        }
+                        Outcome::Err(r) => {
+                            self.conn = Some(conn);
+                            Err(r)
+                        }
                     };
                 }
                 Err(Broken::Before) => {
@@ -467,5 +527,43 @@ impl Link {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apps_have_a_name_a_person_knows() {
+        let of = |n, t| app_name(n, t);
+        assert_eq!(of("claude-code", None).unwrap(), "Claude Code");
+        assert_eq!(
+            of("codex-mcp-client", Some("Codex")).unwrap(),
+            "ChatGPT or Codex"
+        );
+        assert_eq!(of("x", Some("Some App 2")).unwrap(), "Some App 2");
+        assert_eq!(of("some-app", None).unwrap(), "some-app");
+        assert_eq!(of("some-app", Some("a\nb")).unwrap(), "some-app");
+        assert_eq!(of("", None), None);
+        assert_eq!(of("\u{202e}x", Some(&"x".repeat(41))), None);
+    }
+
+    /// The five codes and their kinds, and nothing else.
+    #[test]
+    fn only_the_agreed_codes_shut_the_add_on_out() {
+        use RefusalKind::*;
+        let of = |k, c| Shut::of(&Refusal::coded(k, c, "x"));
+        for c in [
+            "old_copy_runs",
+            "restart_needed",
+            "changed",
+            "not_installed",
+        ] {
+            assert!(of(Unauthorized, c).is_some(), "{c}");
+            assert_eq!(of(Refused, c), None);
+        }
+        assert_eq!(of(Internal, "not_checked"), Some(Shut::NotChecked));
+        assert_eq!(of(Unauthorized, "unauthorized"), None);
     }
 }
