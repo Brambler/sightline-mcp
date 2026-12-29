@@ -10,6 +10,10 @@ It reads no demos, saves nothing in your projects and never starts CS2.
 
 ## Set up
 
+You need Sightline 0.2.0 or newer on 64-bit Windows, and Claude Code, ChatGPT or
+Codex. Nothing else has to be installed. The program isn't signed, so Windows or
+an antivirus may stop it.
+
 1. In Sightline, open **Settings > Add-ons** and install **Sightline Assistant**.
 2. Its card has a row for each assistant found on this PC. Choose **Set up**,
    then close that app and open it again.
@@ -101,6 +105,10 @@ If you change the project while the assistant works, its next change is refused
 as `stale` and it has to look again first. The same goes for a change whose
 connection broke: it is never sent twice.
 
+While CS2 is open from Sightline (Play in CS2), changes to your project can be
+held back. The assistant then says which button to click in Sightline: it can't
+start, play, stop or close anything in CS2 itself.
+
 ## Security and privacy
 
 The threat model is `docs/research.md` §28.5 in the Sightline repository.
@@ -135,9 +143,13 @@ Rust 1.97.1 or newer, and Python 3 to pack it:
 
 ```powershell
 cargo test --locked
-cargo build --locked --release
-python -I pack.py target\release\sightline-mcp.exe sightline-assistant-0.2.0.sightline-addon.zip
+python -I pack.py sightline-assistant-0.3.0.sightline-addon.zip
 ```
+
+`pack.py` builds the program itself, so that it runs on a clean Windows and
+holds none of your PC's folders, and stops if anything private is left in it.
+It prints the package's SHA-256 and the commit it was built from. The same
+commit built in the same folder with the same Rust gives the same package.
 
 The tests drive the real program over stdio against a fake Sightline, and its
 setup against stand-ins for the assistants' commands, in folders of their own.

@@ -126,8 +126,10 @@
 //! A new command is a new [`Request`] variant with a new name in
 //! [`FEATURES`], which the hello lists, so an add-on can tell whether this
 //! Sightline has it without a new [`PROTOCOL`]. Fields added to replies are
-//! optional to read. [`PROTOCOL`] goes up when an existing request or reply
-//! changes its meaning. Work that outlasts a request (a render job) should
+//! optional to read, and a kind an add-on doesn't know (of a map's state, a
+//! wall's, a view's or an issue) reads as the one that says so, so an add-on
+//! goes on working with a newer Sightline. [`PROTOCOL`] goes up when an
+//! existing request or reply changes its meaning. Work that outlasts a request (a render job) should
 //! be one command that starts it and returns an id, and one that asks how
 //! that id is doing.
 
@@ -140,8 +142,8 @@ pub mod proof;
 pub const PROTOCOL: u32 = 2;
 
 /// What this version can do beyond `status`, sent in the hello.
-pub const FEATURES: [&str; 8] = [
-    "steer", "edit", "shots", "moments", "pictures", "review", "track", "drafts",
+pub const FEATURES: [&str; 9] = [
+    "steer", "edit", "shots", "moments", "pictures", "review", "track", "drafts", "impact",
 ];
 
 /// Longest request line, in bytes, including its newline.
@@ -154,6 +156,20 @@ pub mod switch {
     pub const STEER: &str = "Move the playhead and the camera";
     pub const EDIT: &str = "Change paths and shots";
     pub const NAMES: &str = "See player names";
+}
+
+/// What Sightline says while CS2 is open from it (Play in CS2). A refusal's
+/// code is the constant's name with `cs2_` before it, in lowercase.
+pub mod cs2 {
+    pub const OPEN: &str =
+        "CS2 is open from Sightline, so add-ons can't change the project. Nothing was changed.";
+    pub const CLOSING: &str = "CS2 is closing. Nothing was changed.";
+    pub const PICTURE: &str =
+        "Sightline can only take pictures of the moment on screen while CS2 is open.";
+    pub const LIST: &str =
+        "CS2 is playing the shot list, so add-ons can't change the project. Nothing was changed.";
+    pub const SHOWN: &str =
+        "CS2 is showing that path or shot, so add-ons can't change it now. Nothing was changed.";
 }
 
 /// Sent for a name the user typed while they don't share names.
@@ -650,6 +666,62 @@ pub enum Change {
     Delete { item: Item },
     /// Replace a path with a fix its review offered.
     WallFix { path: u32, fix: WallFix },
+    /// A new impact shot: a camera path that stands low and close beside
+    /// the shot line and holds on a player as they are killed.
+    /// Sightline picks the place and keeps clear of walls; refused when
+    /// there is no good one.
+    ImpactNew {
+        /// The kill's tick, from a moment's or a review's kills.
+        kill: i64,
+        /// The killed player's index. Two players can die on one tick.
+        victim: u16,
+        #[serde(default)]
+        name: Option<String>,
+        /// Numbers to keep to; what is left out is chosen.
+        #[serde(default)]
+        camera: Option<ImpactSet>,
+    },
+    /// Change an impact shot's numbers; fields left out keep their value.
+    /// The camera goes exactly there: `done` says when a wall or the body
+    /// is in the way. Refused once the path's keys were changed by hand.
+    ImpactSet { path: u32, camera: ImpactSet },
+}
+
+/// An impact shot's camera. A number out of its range is refused.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields, default)]
+pub struct ImpactSet {
+    /// Which side of the shot line the camera stands on, seen from the
+    /// killer.
+    pub side: Option<Side>,
+    /// Degrees from the shot's direction, 0 to 180: 90 looks from
+    /// the side (tried first), below 90 stands further along the shot,
+    /// above 90 nearer the killer. Without a shot line (bomb, fire, fall) 0
+    /// is where the victim faced.
+    pub angle: Option<f64>,
+    /// Units along the floor from the victim's feet, 40 to 400 (a player is
+    /// 72 tall). 120 is tried first, then closer.
+    pub distance: Option<f64>,
+    /// Units above the floor under the camera, 8 to 200. 24 is tried first.
+    pub height: Option<f64>,
+    /// Horizontal field of view in degrees (CS2's, at 4:3), 20 to 120.
+    /// Default: 75, or 90 from close up.
+    pub fov: Option<f64>,
+    /// Seconds before the kill, 0.1 to 5. Default: 0.5.
+    pub before: Option<f64>,
+    /// Seconds after the kill, 0.25 to 8. Default: 1.75. Cut where the body
+    /// is gone or the round over.
+    pub after: Option<f64>,
+}
+
+/// A side of the shot line, seen from the killer.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Left,
+    Right,
 }
 
 /// A follow camera's settings to change; the rest keep their value (a new
@@ -958,6 +1030,15 @@ impl Refusal {
                 "Work from the rounds and players in status and look at ticks, or ask the user for another demo."
             }
             "no_fix" => "Review the path again and use a fix it offers.",
+            "no_place" => {
+                "Try another kill, give a distance, height or angle of your own, or use a follow shot."
+            }
+            "walls_loading" => "Send the same again in a few seconds: the map is being loaded.",
+            "no_kill" => "Use a kill's tick and victim from a moment search or a review.",
+            "not_impact" => {
+                "Make a new impact shot of the kill, or change the path's keys one by one."
+            }
+            "too_much" => "Send fewer impact shots at once.",
             "audition" => {
                 "Ask the user to choose Assign camera or drop the camera they are trying out in Sightline."
             }
@@ -970,7 +1051,17 @@ impl Refusal {
             "no_guard" => "Ask for status, then send this again.",
             "playing" => "Wait until the playback stops, or ask the user to pause it.",
             "cs2_open" => {
-                "Reviews and pictures at the playhead work meanwhile. For more, ask the user to choose Close CS2 in Sightline's toolbar."
+                "Tell the user: \"Click Close CS2 at the top of Sightline's window, then tell me to go on.\" While CS2 is still starting, the button works as soon as CS2 is up. Don't try again before that. Searches, tracks and reviews (also of drafts) and pictures at the playhead work meanwhile."
+            }
+            "cs2_closing" => "Try again in a few seconds.",
+            "cs2_picture" => {
+                "Tell the user: \"Click Close CS2 at the top of Sightline's window, then tell me to go on.\" Searches, tracks and reviews (also of drafts) and pictures at the playhead work meanwhile."
+            }
+            "cs2_list" => {
+                "Tell the user: \"Stop the list at the top of Sightline's window, then tell me to go on.\""
+            }
+            "cs2_shown" => {
+                "Change something else meanwhile, or tell the user: \"Click Stop at the top of Sightline's window, then tell me to go on.\" While CS2 is still starting, Stop comes as soon as CS2 is up."
             }
             "too_big" => "Delete paths or shots that aren't needed any more, or ask the user to.",
             "stretch" => "Ask for a shorter stretch (from and to) or fewer players.",
@@ -1040,7 +1131,10 @@ pub struct Status {
     /// The document as this status shows it.
     pub guard: Guard,
     pub allowed: Allowed,
-    /// Why edits and pictures would be refused right now, if they would.
+    /// Why Sightline takes no edits and pictures right now, if it doesn't: the
+    /// user is typing, a demo is loading and so on. Not every reason for a
+    /// refusal: what an open CS2 keeps waiting is in `cs2`, and pictures also
+    /// wait while the demo plays (`playing`).
     pub busy: Option<String>,
     pub demo: Option<DemoInfo>,
     /// The map Sightline draws.
@@ -1067,6 +1161,62 @@ pub struct Status {
     pub can_redo: bool,
     /// The render's output size, whose shape pictures have.
     pub render_size: [u32; 2],
+    /// Play in CS2; `None` while CS2 isn't open from Sightline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cs2: Option<Cs2Info>,
+}
+
+/// CS2 while it is open from Sightline (Play in CS2), as the bar at the top
+/// of Sightline's window shows it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cs2Info {
+    pub stage: Cs2Stage,
+    /// The path or shot CS2 shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shows: Option<Item>,
+    /// CS2 still shows the older version of it: only the user's Play again
+    /// brings the new one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub older: bool,
+    /// Its depth of field needs a CS2 restart, which only the user starts.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub restart: bool,
+    /// CS2 is playing the shot list.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub list: bool,
+    #[serde(default)]
+    pub edits: Cs2Edits,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Cs2Stage {
+    /// CS2 is on its way, or loads the demo.
+    Starting,
+    Open,
+    Restarting,
+    Closing,
+    /// One this version doesn't know.
+    #[serde(other)]
+    Other,
+}
+
+/// Which edits CS2 holds back while it is open.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Cs2Edits {
+    /// Every one (`cs2_open`).
+    AllRefused,
+    /// Those of what CS2 shows (`cs2_shown`).
+    ShownRefused,
+    /// One this version doesn't know.
+    #[default]
+    #[serde(other)]
+    Other,
 }
 
 /// What the user lets this add-on do (Settings > Add-ons). Looking needs no
@@ -1093,6 +1243,9 @@ pub enum MapState {
     Ready,
     /// Not imported yet, or it didn't load: players move over a plain grid.
     Missing,
+    /// One a newer Sightline has; never sent.
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1169,6 +1322,27 @@ pub struct PathInfo {
     /// `None` when left out (see [`Request::Status`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<Vec<Key>>,
+    /// Set while the path is an impact shot; gone once its keys were
+    /// changed by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<ImpactInfo>,
+}
+
+/// An impact shot's numbers in force ([`ImpactSet`] explains them).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct ImpactInfo {
+    /// The kill's tick.
+    pub kill: i64,
+    pub victim: u16,
+    pub side: Side,
+    pub angle: f64,
+    pub distance: f64,
+    pub height: f64,
+    pub fov: f64,
+    pub before: f64,
+    pub after: f64,
+    /// It looks along the shot, not across it (little room at the sides).
+    pub along: bool,
 }
 
 /// A POV shot (`follow` is `None`: the player's eyes) or a follow shot.
@@ -1266,6 +1440,17 @@ pub struct MomentInfo {
     /// For a clutch, how many enemies were left.
     pub clutch_against: Option<u8>,
     pub kills: Vec<KillInfo>,
+    /// The kill worth an impact shot ([`Change::ImpactNew`]), on strong
+    /// moments only and at most one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<ImpactHint>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImpactHint {
+    /// The kill's tick.
+    pub kill: i64,
+    pub victim: u16,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1335,6 +1520,54 @@ pub struct Review {
     /// The map's geometry or the wall check isn't ready: ask again in a few
     /// seconds for the rest.
     pub pending: bool,
+    /// The time after a kill inside the item: the impact shot's own, else
+    /// the subject's death, else the last one. `None` when the item ends
+    /// with the kill or shows none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_kill: Option<AfterKill>,
+}
+
+/// Whether a captured body stays in the picture after a kill.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AfterKill {
+    /// The kill's tick.
+    pub kill: i64,
+    pub victim: u16,
+    /// Where the body's place comes from.
+    pub fall: Fall,
+    /// The captured body at some ticks after the kill; empty without one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at: Vec<BodyView>,
+}
+
+/// The body at one tick.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct BodyView {
+    pub tick: i64,
+    /// Share of the body in the picture, 0 to 1.
+    pub in_frame: f64,
+    /// Share of the picture's width a body lying across it would take
+    /// there. Below 0.15 is small.
+    pub width: f64,
+    /// Share of the body behind a wall, 0 to 1; `None` when the map
+    /// couldn't be checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<f64>,
+}
+
+/// Where a body's place after the kill comes from. Demos don't hold the
+/// fall, and CS2 makes it up anew each time.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Fall {
+    /// Captured once in CS2 by the user. In a recording the body can end up
+    /// elsewhere.
+    Captured,
+    /// Not known.
+    None,
+    /// Something a newer Sightline added.
+    #[serde(other)]
+    Other,
 }
 
 /// How often and how large a player is in frame.
@@ -1390,7 +1623,8 @@ pub enum Sight {
     Blocked,
     /// Through a smoke (as a ball around where it popped).
     Smoke,
-    /// The map couldn't be checked.
+    /// The map couldn't be checked, or a newer Sightline says something else.
+    #[serde(other)]
     Unknown,
 }
 
@@ -1414,6 +1648,8 @@ pub enum WallState {
     NothingFound,
     /// Still being worked out.
     Checking,
+    /// Or a newer Sightline says something else: see the note.
+    #[serde(other)]
     NotChecked,
 }
 
@@ -1442,6 +1678,9 @@ pub enum IssueKind {
     AbruptMove,
     /// The subject is very small.
     SubjectSmall,
+    /// One a newer Sightline has: see the message. Never sent.
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1490,6 +1729,9 @@ pub struct Image {
     /// Sightline's own 3D recreation: the gun, sky, fog and colour grade
     /// show only in a recording, and the HUD mock-up is approximate.
     pub caption: String,
+    /// Set when a frame shows a fallen body, which is always a captured one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fall: Option<Fall>,
 }
 
 impl Reply {
@@ -1581,6 +1823,66 @@ mod tests {
             let next = Refusal::coded(RefusalKind::Refused, code, "").next_step();
             assert!(next.contains(name) && next.contains(switch::PAGE), "{next}");
         }
+    }
+
+    /// What an agent passes on names the button, and never sends it into
+    /// a loop of tries.
+    #[test]
+    fn cs2_refusals_say_what_the_user_clicks() {
+        for (code, message, button) in [
+            ("cs2_open", cs2::OPEN, "Close CS2"),
+            ("cs2_picture", cs2::PICTURE, "Close CS2"),
+            ("cs2_list", cs2::LIST, "Stop the list"),
+            ("cs2_shown", cs2::SHOWN, "Stop"),
+        ] {
+            let r = Refusal::coded(RefusalKind::Busy, code, message);
+            let next = r.next_step();
+            assert_ne!(next, RefusalKind::Busy.next_step(), "{code}");
+            let said = next.to_lowercase();
+            assert!(said.contains("tell the user: \""), "{next}");
+            assert!(next.contains(button), "{next}");
+            assert!(next.contains("at the top of Sightline's window"), "{next}");
+        }
+        let closing = Refusal::coded(RefusalKind::Busy, "cs2_closing", cs2::CLOSING);
+        assert_eq!(closing.next_step(), "Try again in a few seconds.");
+    }
+
+    /// Ids only, nothing that says "no", and what a newer Sightline adds
+    /// still reads.
+    #[test]
+    fn cs2_in_the_status_is_short_and_can_grow() {
+        let quiet = Cs2Info {
+            stage: Cs2Stage::Open,
+            shows: Some(Item::Path(3)),
+            older: false,
+            restart: false,
+            list: false,
+            edits: Cs2Edits::AllRefused,
+        };
+        let json = serde_json::to_value(quiet).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"stage": "open", "shows": {"path": 3}, "edits": "all_refused"})
+        );
+        assert_eq!(serde_json::from_value::<Cs2Info>(json).unwrap(), quiet);
+        let all = Cs2Info {
+            stage: Cs2Stage::Restarting,
+            shows: Some(Item::Shot(2)),
+            older: true,
+            restart: true,
+            list: true,
+            edits: Cs2Edits::ShownRefused,
+        };
+        let json = serde_json::to_string(&all).unwrap();
+        assert_eq!(serde_json::from_str::<Cs2Info>(&json).unwrap(), all);
+        let newer: Cs2Info =
+            serde_json::from_str(r#"{"stage":"asleep","edits":"some","more":1}"#).unwrap();
+        assert_eq!(
+            (newer.stage, newer.edits, newer.shows),
+            (Cs2Stage::Other, Cs2Edits::Other, None)
+        );
+        let bare: Cs2Info = serde_json::from_str(r#"{"stage":"open"}"#).unwrap();
+        assert_eq!(bare.edits, Cs2Edits::Other);
     }
 
     fn parse(line: &str) -> Result<Envelope, serde_json::Error> {
@@ -1761,6 +2063,9 @@ mod tests {
             r#"{"do":"shot_set","shot":1,"eyes":true}"#,
             r#"{"do":"delete","item":{"path":1}}"#,
             r#"{"do":"wall_fix","path":1,"fix":"lift_over"}"#,
+            r#"{"do":"impact_new","kill":5120,"victim":3}"#,
+            r#"{"do":"impact_new","kill":5120,"victim":3,"name":"a","camera":{"side":"left","angle":65,"after":2}}"#,
+            r#"{"do":"impact_set","path":1,"camera":{"side":"right","distance":96,"height":40,"fov":80,"before":1}}"#,
         ] {
             let json = format!(r#"{{"cmd":"edit","changes":[{change}]}}"#);
             let r = req(&json).unwrap_or_else(|e| panic!("{change}: {e}"));
@@ -1781,6 +2086,9 @@ mod tests {
             r#"{"cmd":"edit","changes":[{"do":"save"}]}"#,
             r#"{"cmd":"edit","changes":[{"do":"path_set","path":1,"file":"x"}]}"#,
             r#"{"cmd":"edit","changes":[{"do":"shot_set","shot":1,"follow":{"bak":1}}]}"#,
+            r#"{"cmd":"edit","changes":[{"do":"impact_new","kill":1}]}"#,
+            r#"{"cmd":"edit","changes":[{"do":"impact_set","path":1,"camera":{"dist":1}}]}"#,
+            r#"{"cmd":"edit","changes":[{"do":"impact_set","path":1,"camera":{"side":"front"}}]}"#,
             // The first protocol's commands.
             r#"{"cmd":"key_add"}"#,
             r#"{"cmd":"capture"}"#,
@@ -1902,6 +2210,7 @@ mod tests {
                     draft: true,
                     ticks: vec![64.0, 128.5],
                     caption: "free camera".into(),
+                    fall: Some(Fall::Captured),
                 }),
             ),
         ];
@@ -1918,12 +2227,43 @@ mod tests {
     }
 
     #[test]
+    fn a_fall_a_newer_sightline_knows_still_reads() {
+        let read = |s: &str| serde_json::from_str::<Fall>(s).unwrap();
+        assert_eq!(read(r#""captured""#), Fall::Captured);
+        assert_eq!(read(r#""none""#), Fall::None);
+        assert_eq!(read(r#""from_the_demo""#), Fall::Other);
+    }
+
+    #[test]
+    fn a_path_without_impact_reads_and_writes_as_before() {
+        let old = r#"{"id":1,"name":"Path 1","smoothing":"linear","keys_needed":2,"key_count":0,"range":null}"#;
+        let p: PathInfo = serde_json::from_str(old).unwrap();
+        assert!(p.impact.is_none());
+        assert_eq!(serde_json::to_string(&p).unwrap(), old);
+    }
+
+    #[test]
     fn a_hello_without_features_or_with_new_fields_still_reads() {
         let r: Response = serde_json::from_str(
             r#"{"kind":"hello","app_version":"1","protocol":2,"proof":"ab","later":[1]}"#,
         )
         .unwrap();
         assert!(matches!(r, Response::Hello { features, .. } if features.is_empty()));
+    }
+
+    #[test]
+    fn kinds_from_a_newer_sightline_still_read() {
+        fn read<T: serde::de::DeserializeOwned>(kind: &str) -> T {
+            serde_json::from_value(kind.into()).unwrap()
+        }
+        assert_eq!(read::<MapState>("later"), MapState::Other);
+        assert_eq!(read::<MapState>("missing"), MapState::Missing);
+        assert_eq!(read::<Sight>("later"), Sight::Unknown);
+        assert_eq!(read::<Sight>("unknown"), Sight::Unknown);
+        assert_eq!(read::<WallState>("later"), WallState::NotChecked);
+        assert_eq!(read::<WallState>("not_checked"), WallState::NotChecked);
+        assert_eq!(read::<IssueKind>("later"), IssueKind::Other);
+        assert_eq!(read::<IssueKind>("subject_small"), IssueKind::SubjectSmall);
     }
 
     #[test]

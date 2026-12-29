@@ -8,12 +8,14 @@
 //! so a program listening on the port of a Sightline that crashed isn't
 //! believed.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use sightline_remote::{
-    Access, DISCOVERY_DIR, Discovery, Envelope, Guard, MAX_REQUEST, Outcome, PROTOCOL, Refusal,
-    RefusalKind, Reply, Request, Response, TOKEN_HEX_LEN,
+    Access, Change, DISCOVERY_DIR, Discovery, Envelope, Guard, MAX_REQUEST, Outcome, PROTOCOL,
+    Refusal, RefusalKind, Reply, Request, Response, TOKEN_HEX_LEN,
     proof::{self, Side},
 };
 use tokio::io::AsyncWriteExt;
@@ -55,6 +57,7 @@ pub const CLIENT_NAME: &str = "sightline-mcp";
 pub mod msg {
     pub const OFFLINE: &str = "Sightline isn't reachable. Either it isn't open, or this add-on is off in Sightline or needs attention there: see Settings > Add-ons.";
     pub const PROTOCOL: &str = "This Sightline speaks a different control protocol than this add-on. Update Sightline or sightline-mcp so they match.";
+    pub const OLD_SIGHTLINE: &str = "This Sightline can't make impact shots yet. Nothing was changed. Tell the user that a newer Sightline can (Help > Check for updates).";
     pub const BUSY_CLIENT: &str =
         "Another assistant is using Sightline right now. Try again in a few seconds.";
     pub const MAYBE_DONE: &str = "The connection to Sightline was lost while it worked on this request, so it may or may not have been done. Call sightline_status to see.";
@@ -196,6 +199,19 @@ struct Conn {
     /// Bytes read past the last reply line.
     buf: Vec<u8>,
     last_used: Instant,
+    /// What this Sightline said it can do.
+    features: Vec<String>,
+}
+
+/// The feature a request needs that not every Sightline has.
+fn needs(req: &Request) -> Option<&'static str> {
+    let changes = match req {
+        Request::Edit { changes, .. } => changes,
+        Request::Review { draft, .. } | Request::Picture { draft, .. } => draft,
+        _ => return None,
+    };
+    let impact = |c: &Change| matches!(c, Change::ImpactNew { .. } | Change::ImpactSet { .. });
+    changes.iter().any(impact).then_some("impact")
 }
 
 /// Why a read or write on an open connection failed.
@@ -287,6 +303,26 @@ impl Conn {
     }
 }
 
+/// So many edits made here are remembered, far more than fit into one wait.
+const OWN_EDITS: usize = 64;
+
+/// The newest project seen, readable while the connection is in use.
+#[derive(Clone, Default)]
+pub struct Seen(Arc<std::sync::Mutex<Option<Guard>>>);
+
+impl Seen {
+    pub fn get(&self) -> Option<Guard> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, guard: Option<Guard>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = guard;
+    }
+}
+
 /// The add-on's one connection to Sightline.
 #[derive(Default)]
 pub struct Link {
@@ -296,7 +332,10 @@ pub struct Link {
     /// itself. Sent with every request that needs a guard, so one decided on
     /// an older project is refused as stale. A stale refusal doesn't move
     /// it: only looking again does.
-    seen: Option<Guard>,
+    pub seen: Seen,
+    /// The project before and after each edit made here, the newest last:
+    /// how a request that waits keeps up with those, and with nothing else.
+    own: VecDeque<(Guard, Guard)>,
     /// The app that runs this add-on ([`app_name`]).
     pub app: Option<String>,
 }
@@ -380,6 +419,7 @@ impl Link {
                 stream,
                 buf: Vec::new(),
                 last_used: Instant::now(),
+                features: Vec::new(),
             };
             let Some(nonce) = proof::nonce() else {
                 continue;
@@ -398,10 +438,14 @@ impl Link {
                 Ok(Reply {
                     result:
                         Outcome::Ok(Response::Hello {
-                            protocol: p, proof, ..
+                            protocol: p,
+                            proof,
+                            features,
+                            ..
                         }),
                     ..
                 }) if p == PROTOCOL && proof::verify(&d.token, Side::Server, &nonce, &proof) => {
+                    conn.features = features;
                     return Ok(conn);
                 }
                 Ok(Reply {
@@ -432,38 +476,70 @@ impl Link {
     /// once, on a fresh connection if the old one broke. One that might
     /// have been done comes back as `internal` / `may_have_been_done`, and
     /// the project has to be looked at again.
-    pub async fn call(&mut self, req: Request) -> Result<Answer, Refusal> {
+    ///
+    /// `decided` is the project the request was decided on: [`Link::seen`]
+    /// when the assistant sent it, and the same one again when it is asked
+    /// again, so a change the user made meanwhile still refuses it, whoever
+    /// has looked since.
+    pub async fn call(
+        &mut self,
+        req: Request,
+        decided: &mut Option<Guard>,
+    ) -> Result<Answer, Refusal> {
         let guard = if req.needs_guard() {
-            let Some(g) = self.seen.clone() else {
+            let Some(g) = decided.take() else {
                 return Err(refusal(RefusalKind::Stale, "no_guard", msg::NO_GUARD));
             };
+            let g = self.after_own(g);
+            *decided = Some(g.clone());
             Some(g)
         } else {
             None
         };
+        let from = guard.clone();
         let retry_safe = req.access() == Access::Read;
         let result = self
             .exchange(Envelope { id: 0, guard, req }, retry_safe)
             .await;
         match result {
             Ok(response) => {
+                if let (Some(from), Response::Edited(e)) = (from, &response)
+                    && from != e.guard
+                {
+                    if self.own.len() == OWN_EDITS {
+                        self.own.pop_front();
+                    }
+                    self.own.push_back((from, e.guard.clone()));
+                }
                 let changed = match (guard_of(&response), &response) {
                     (Some(g), Response::Status(_) | Response::Edited(_)) => {
-                        self.seen = Some(g.clone());
+                        self.seen.set(Some(g.clone()));
                         false
                     }
-                    (Some(g), _) => self.seen.as_ref().is_some_and(|s| s != g),
+                    (Some(g), _) => self.seen.get().is_some_and(|s| s != *g),
                     (None, _) => false,
                 };
                 Ok(Answer { response, changed })
             }
             Err(r) => {
                 if r.code == "may_have_been_done" {
-                    self.seen = None;
+                    self.seen.set(None);
                 }
                 Err(r)
             }
         }
+    }
+
+    /// `g`, or the project as edits made here have left it since. Sightline
+    /// took each of those on exactly the project before it, so nobody else's
+    /// change is in between.
+    fn after_own(&self, mut g: Guard) -> Guard {
+        for (from, to) in &self.own {
+            if *from == g {
+                g = to.clone();
+            }
+        }
+        g
     }
 
     async fn exchange(
@@ -488,6 +564,16 @@ impl Link {
                 Some(c) => c,
                 None => self.connect().await?,
             };
+            if let Some(f) = needs(&envelope.req)
+                && !conn.features.iter().any(|has| has == f)
+            {
+                self.conn = Some(conn);
+                return Err(refusal(
+                    RefusalKind::Unsupported,
+                    "old_sightline",
+                    msg::OLD_SIGHTLINE,
+                ));
+            }
             envelope.id = self.id();
             match conn.exchange(&envelope, REPLY_TIMEOUT, MAX_REPLY).await {
                 Ok(reply) => {
@@ -533,6 +619,22 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_waiting_request_keeps_up_with_edits_made_here_only() {
+        let at = |revision| Guard {
+            session: "0".repeat(32),
+            revision,
+        };
+        let link = Link {
+            own: [(at(1), at(2)), (at(2), at(3)), (at(5), at(6))].into(),
+            ..Link::default()
+        };
+        assert_eq!(link.after_own(at(1)), at(3));
+        // From 3 to 5 was the user's.
+        assert_eq!(link.after_own(at(3)), at(3));
+        assert_eq!(link.after_own(at(5)), at(6));
+    }
 
     #[test]
     fn apps_have_a_name_a_person_knows() {

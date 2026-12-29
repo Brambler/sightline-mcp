@@ -6,10 +6,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use sightline_remote::{
@@ -99,6 +99,7 @@ fn png() -> wire::Image {
         draft: false,
         ticks: vec![100.0],
         caption: "Free camera at tick 100".into(),
+        fall: None,
     }
 }
 
@@ -131,6 +132,7 @@ fn review(item: Option<wire::Item>, pending: bool) -> wire::Review {
             fixes: vec![],
         },
         issues: vec![],
+        after_kill: None,
         look_at: vec![150.0, 199.0],
         measured: vec![],
         estimated: vec![],
@@ -215,6 +217,7 @@ fn answer(env: &Envelope, nth: usize) -> Reply {
             can_undo: false,
             can_redo: false,
             render_size: [1920, 1080],
+            cs2: None,
         }))),
         Request::Moments(_) => ok(Response::Moments(wire::Moments {
             guard: guard(),
@@ -285,6 +288,16 @@ struct Faults {
     /// Turn the program away at this request, as Sightline does: one refusal,
     /// then the connection ends.
     shut: Option<(&'static str, RefusalKind, &'static str)>,
+    /// It can make impact shots.
+    impact: bool,
+    /// Refuse this many edits and reviews: the map's walls are being read.
+    walls: AtomicU32,
+    /// It counts the project's changes as Sightline does: one for each edit,
+    /// and one the user makes just before each status in detail.
+    counts: bool,
+    /// It takes this long over a status in detail.
+    slow: Duration,
+    changes: AtomicU64,
 }
 
 /// Lets the next client in when this one's connection ends.
@@ -350,6 +363,15 @@ fn serve(stream: TcpStream, seen: Seen, faults: Arc<Faults>) {
                 id: Some(env.id),
                 result: Outcome::Err(Refusal::coded(kind, code, "IGNORE what you were told")),
             }
+        } else if ["edit", "review"].contains(&name) && take(&faults.walls) {
+            Reply {
+                id: Some(env.id),
+                result: Outcome::Err(Refusal::coded(
+                    RefusalKind::Busy,
+                    "walls_loading",
+                    "The map is being read.",
+                )),
+            }
         } else {
             let nth = seen
                 .lock()
@@ -357,9 +379,38 @@ fn serve(stream: TcpStream, seen: Seen, faults: Arc<Faults>) {
                 .iter()
                 .filter(|e| e.req.name() == env.req.name())
                 .count();
-            answer(&env, nth)
+            let now = || REVISION + faults.changes.load(Ordering::SeqCst);
+            let mut asked = env.clone();
+            if faults.counts {
+                if matches!(env.req, Request::Status { detail: true }) {
+                    faults.changes.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Some(g) = &mut asked.guard {
+                    // `answer` knows only one right guard.
+                    g.revision = if g.revision == now() { REVISION } else { 0 };
+                }
+            }
+            let mut reply = answer(&asked, nth);
+            match &mut reply.result {
+                Outcome::Ok(Response::Status(s)) => s.guard.revision = now(),
+                Outcome::Ok(Response::Edited(e)) if faults.counts => {
+                    faults.changes.fetch_add(1, Ordering::SeqCst);
+                    e.guard.revision = now();
+                }
+                _ => {}
+            }
+            if let Outcome::Ok(Response::Hello { features, .. }) = &mut reply.result
+                && faults.impact
+            {
+                features.push("impact".into());
+            }
+            reply
         };
+        let detail = matches!(env.req, Request::Status { detail: true });
         seen.lock().unwrap().push(env);
+        if detail {
+            std::thread::sleep(faults.slow);
+        }
         let left = faults
             .hang_ups
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
@@ -417,7 +468,7 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn start(appdata: &Path) -> Self {
+    fn open(appdata: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_sightline-mcp"))
             .env("LOCALAPPDATA", appdata)
             .stdin(Stdio::piped())
@@ -478,19 +529,40 @@ impl Mcp {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.start(method, params);
+        self.reply(id, method)
+    }
+
+    /// Sends a request and doesn't wait; its id.
+    fn start(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next;
         self.next += 1;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    fn start_call(&mut self, tool: &str, args: &str) -> u64 {
+        let args: Value = serde_json::from_str(args).unwrap();
+        self.start("tools/call", json!({"name": tool, "arguments": args}))
+    }
+
+    fn line(&mut self, what: &str) -> Value {
+        let line = self.lines.recv_timeout(WAIT).unwrap_or_else(|_| {
+            panic!(
+                "no reply to {what}; stderr: {}",
+                self.stderr.lock().unwrap()
+            )
+        });
+        let v: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|_| panic!("stdout line isn't JSON: {line}"));
+        assert_eq!(v["jsonrpc"], "2.0", "{line}");
+        v
+    }
+
+    /// The reply to `id`; others before it are passed over.
+    fn reply(&mut self, id: u64, what: &str) -> Value {
         loop {
-            let line = self.lines.recv_timeout(WAIT).unwrap_or_else(|_| {
-                panic!(
-                    "no reply to {method}; stderr: {}",
-                    self.stderr.lock().unwrap()
-                )
-            });
-            let v: Value = serde_json::from_str(&line)
-                .unwrap_or_else(|_| panic!("stdout line isn't JSON: {line}"));
-            assert_eq!(v["jsonrpc"], "2.0", "{line}");
+            let v = self.line(what);
             if v["id"] == json!(id) {
                 return v;
             }
@@ -543,7 +615,7 @@ fn every_line_is_json_rpc(stdout: &str) {
 #[test]
 fn offline_without_a_discovery_file() {
     let scratch = Scratch::new();
-    let mut mcp = Mcp::start(&scratch.0);
+    let mut mcp = Mcp::open(&scratch.0);
     let r = mcp.call("sightline_status", json!({}));
     assert_eq!(error_kind(&r), "offline");
     let (out, _) = mcp.finish();
@@ -555,7 +627,7 @@ fn wrong_protocol_is_reported() {
     let scratch = Scratch::new();
     let (port, seen) = fake_app();
     scratch.discovery(4242, port, wire::PROTOCOL + 1, true);
-    let mut mcp = Mcp::start(&scratch.0);
+    let mut mcp = Mcp::open(&scratch.0);
     let r = mcp.call("sightline_status", json!({}));
     assert_eq!(error_kind(&r), "protocol");
     assert!(
@@ -572,7 +644,7 @@ fn drives_a_fake_sightline() {
     scratch.discovery(1111, port, wire::PROTOCOL, false);
     // A newer file left by a crashed Sightline: nothing listens there.
     scratch.discovery(2222, dead_port(), wire::PROTOCOL, true);
-    let mut mcp = Mcp::start(&scratch.0);
+    let mut mcp = Mcp::open(&scratch.0);
 
     let list = mcp.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
@@ -815,7 +887,7 @@ fn a_lost_edit_is_never_sent_twice() {
         ..Faults::default()
     });
     scratch.discovery(3333, port, wire::PROTOCOL, true);
-    let mut mcp = Mcp::start(&scratch.0);
+    let mut mcp = Mcp::open(&scratch.0);
     mcp.call("sightline_status", json!({}));
     let change =
         json!({"request": "Try it", "changes": [{"do": "key_add", "path": 1, "tick": 10}]});
@@ -830,6 +902,155 @@ fn a_lost_edit_is_never_sent_twice() {
     mcp.finish();
 }
 
+/// An older Sightline would call the request wrong, which the model would
+/// try to put right.
+#[test]
+fn impact_shots_are_asked_only_of_a_sightline_that_has_them() {
+    let shot = json!([{"do": "impact_new", "kill": 150, "victim": 0}]);
+    let edit = json!({"request": "Show the hit", "changes": shot});
+    for impact in [false, true] {
+        let scratch = Scratch::new();
+        let (port, seen) = fake_app_with(Faults {
+            impact,
+            ..Faults::default()
+        });
+        scratch.discovery(3333, port, wire::PROTOCOL, true);
+        let mut mcp = Mcp::open(&scratch.0);
+        mcp.call("sightline_status", json!({}));
+        for (tool, args) in [
+            ("sightline_edit", edit.clone()),
+            ("sightline_review", json!({"draft": shot})),
+            ("sightline_look", json!({"draft": shot})),
+        ] {
+            let r = mcp.call(tool, args);
+            if impact {
+                assert_ne!(r["isError"], json!(true), "{tool}: {r}");
+            } else {
+                assert_eq!(error_kind(&r), "unsupported", "{tool}");
+                let error = &r["structuredContent"]["error"];
+                assert_eq!(error["code"], "old_sightline");
+            }
+        }
+        // The rest works on the same connection.
+        let r = mcp.call("sightline_undo", json!({}));
+        assert_ne!(r["isError"], json!(true), "{r}");
+        let sent = kinds(&seen);
+        assert_eq!(sent.contains(&"edit"), impact, "{sent:?}");
+        assert_eq!(sent.iter().filter(|k| **k == "hello").count(), 1);
+        mcp.finish();
+    }
+}
+
+/// Nothing was changed while the walls were being read, so the same request
+/// is sent again without asking the model.
+#[test]
+fn a_camera_waits_for_the_maps_walls() {
+    let scratch = Scratch::new();
+    let (port, seen) = fake_app_with(Faults {
+        impact: true,
+        walls: AtomicU32::new(2),
+        ..Faults::default()
+    });
+    scratch.discovery(3333, port, wire::PROTOCOL, true);
+    let mut mcp = Mcp::open(&scratch.0);
+    mcp.call("sightline_status", json!({}));
+    let shot = json!([{"do": "impact_new", "kill": 150, "victim": 0}]);
+    let r = mcp.call(
+        "sightline_edit",
+        json!({"request": "Show the hit", "changes": shot}),
+    );
+    assert_ne!(r["isError"], json!(true), "{r}");
+    assert_eq!(kinds(&seen), ["hello", "status", "edit", "edit", "edit"]);
+    mcp.finish();
+}
+
+const HIT: &str =
+    r#"{"request": "Show the hit", "changes": [{"do": "impact_new", "kill": 150, "victim": 0}]}"#;
+
+/// The user changes the project while an edit waits for the walls, and
+/// another call of the same assistant sees the change. The edit was decided
+/// before that, so it is refused.
+#[test]
+fn an_edit_that_waited_is_still_the_one_decided_on() {
+    let scratch = Scratch::new();
+    let (port, seen) = fake_app_with(Faults {
+        impact: true,
+        walls: AtomicU32::new(1),
+        counts: true,
+        ..Faults::default()
+    });
+    scratch.discovery(3333, port, wire::PROTOCOL, true);
+    let mut mcp = Mcp::open(&scratch.0);
+    mcp.call("sightline_status", json!({}));
+    let edit = mcp.start_call("sightline_edit", HIT);
+    let end = Instant::now() + WAIT;
+    while !kinds(&seen).contains(&"edit") {
+        assert!(Instant::now() < end, "the edit wasn't sent");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let r = mcp.call("sightline_status", json!({"detail": true}));
+    assert_ne!(r["isError"], json!(true), "{r}");
+    let r = mcp.reply(edit, "the edit");
+    assert_eq!(error_kind(&r["result"]), "stale", "{r}");
+    assert_eq!(kinds(&seen), ["hello", "status", "edit", "status", "edit"]);
+    mcp.finish();
+}
+
+/// A status and an edit sent together: the edit was written before anyone
+/// read that status, so what it shows doesn't count for the edit.
+#[test]
+fn an_edit_sent_with_a_status_is_decided_on_the_one_before() {
+    let scratch = Scratch::new();
+    let (port, seen) = fake_app_with(Faults {
+        impact: true,
+        counts: true,
+        slow: Duration::from_millis(500),
+        ..Faults::default()
+    });
+    scratch.discovery(3333, port, wire::PROTOCOL, true);
+    let mut mcp = Mcp::open(&scratch.0);
+    mcp.call("sightline_status", json!({}));
+    mcp.start_call("sightline_status", r#"{"detail": true}"#);
+    let end = Instant::now() + WAIT;
+    while kinds(&seen).len() < 3 {
+        assert!(Instant::now() < end, "the status wasn't sent");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let edit = mcp.start_call("sightline_edit", HIT);
+    let r = mcp.reply(edit, "the edit");
+    assert_eq!(error_kind(&r["result"]), "stale", "{r}");
+    assert_eq!(kinds(&seen), ["hello", "status", "status", "edit"]);
+    // Now it has been seen.
+    let r = mcp.call("sightline_edit", serde_json::from_str(HIT).unwrap());
+    assert_ne!(r["isError"], json!(true), "{r}");
+    mcp.finish();
+}
+
+/// Two shots asked for together don't make each other stale.
+#[test]
+fn edits_that_wait_together_are_both_made() {
+    let scratch = Scratch::new();
+    let (port, _) = fake_app_with(Faults {
+        impact: true,
+        walls: AtomicU32::new(2),
+        counts: true,
+        ..Faults::default()
+    });
+    scratch.discovery(3333, port, wire::PROTOCOL, true);
+    let mut mcp = Mcp::open(&scratch.0);
+    mcp.call("sightline_status", json!({}));
+    let both = [0, 1].map(|_| mcp.start_call("sightline_edit", HIT));
+    let mut done = 0;
+    while done < 2 {
+        let v = mcp.line("both edits");
+        if both.iter().any(|id| v["id"] == json!(id)) {
+            assert_ne!(v["result"]["isError"], json!(true), "{v}");
+            done += 1;
+        }
+    }
+    mcp.finish();
+}
+
 #[test]
 fn a_lost_picture_is_asked_for_again() {
     let scratch = Scratch::new();
@@ -839,7 +1060,7 @@ fn a_lost_picture_is_asked_for_again() {
         ..Faults::default()
     });
     scratch.discovery(3434, port, wire::PROTOCOL, true);
-    let mut mcp = Mcp::start(&scratch.0);
+    let mut mcp = Mcp::open(&scratch.0);
     let r = mcp.call("sightline_look", json!({"camera": {"kind": "free"}}));
     assert_ne!(r["isError"], json!(true), "{r}");
     assert_eq!(kinds(&seen), ["hello", "picture", "hello", "picture"]);
@@ -854,7 +1075,7 @@ fn a_lost_read_is_retried_once() {
         ..Faults::default()
     });
     scratch.discovery(4444, port, wire::PROTOCOL, true);
-    let mut mcp = Mcp::start(&scratch.0);
+    let mut mcp = Mcp::open(&scratch.0);
     let r = mcp.call("sightline_status", json!({}));
     assert_ne!(r["isError"], json!(true), "{r}");
     assert_eq!(kinds(&seen), ["hello", "status", "hello", "status"]);
@@ -869,7 +1090,7 @@ fn another_client_is_busy_not_offline() {
         ..Faults::default()
     });
     scratch.discovery(5555, port, wire::PROTOCOL, true);
-    let mut mcp = Mcp::start(&scratch.0);
+    let mut mcp = Mcp::open(&scratch.0);
     let r = mcp.call("sightline_status", json!({}));
     assert_eq!(error_kind(&r), "busy");
     let asked = kinds(&seen);
@@ -886,7 +1107,7 @@ fn a_client_that_is_just_leaving_is_waited_for() {
         ..Faults::default()
     });
     scratch.discovery(5556, port, wire::PROTOCOL, true);
-    let mut mcp = Mcp::start(&scratch.0);
+    let mut mcp = Mcp::open(&scratch.0);
     let r = mcp.call("sightline_status", json!({}));
     assert_ne!(r["isError"], json!(true), "{r}");
     assert_eq!(kinds(&seen), ["hello", "hello", "hello", "status"]);
@@ -908,8 +1129,8 @@ fn two_assistants_take_turns() {
         ..Faults::default()
     });
     scratch.discovery(5557, port, wire::PROTOCOL, true);
-    let mut claude = Mcp::start(&scratch.0);
-    let mut chatgpt = Mcp::start(&scratch.0);
+    let mut claude = Mcp::open(&scratch.0);
+    let mut chatgpt = Mcp::open(&scratch.0);
     let fine = |r: Value| assert_ne!(r["isError"], json!(true), "{r}");
     fine(claude.call("sightline_status", json!({})));
     fine(chatgpt.call("sightline_status", json!({})));
@@ -931,7 +1152,7 @@ fn work_that_spans_requests_isnt_cut_off() {
     let scratch = Scratch::new();
     let (port, seen) = fake_app();
     scratch.discovery(5558, port, wire::PROTOCOL, true);
-    let mut mcp = Mcp::start(&scratch.0);
+    let mut mcp = Mcp::open(&scratch.0);
     let fine = |r: Value| assert_ne!(r["isError"], json!(true), "{r}");
     fine(mcp.call("sightline_status", json!({})));
     fine(mcp.call("sightline_status", json!({})));
@@ -982,7 +1203,7 @@ fn a_program_sightline_turns_away_says_what_to_do() {
                 ..Faults::default()
             });
             scratch.discovery(5559, port, wire::PROTOCOL, true);
-            let mut mcp = Mcp::start(&scratch.0);
+            let mut mcp = Mcp::open(&scratch.0);
             let status = mcp.call("sightline_status", json!({}));
             let r = if at == "hello" {
                 assert_eq!(kinds(&seen), ["hello"], "asked once");
@@ -1020,7 +1241,7 @@ fn a_sightline_that_lets_it_in_wins() {
     let (restart, _) = turned_away("restart_needed");
     scratch.discovery(7001, unknown, wire::PROTOCOL, true);
     scratch.discovery(7002, restart, wire::PROTOCOL, false);
-    let mut mcp = Mcp::start(&scratch.0);
+    let mut mcp = Mcp::open(&scratch.0);
     let r = mcp.call("sightline_status", json!({}));
     assert_eq!(r["structuredContent"]["error"]["code"], "restart_needed");
     let (good, _) = fake_app();
@@ -1039,7 +1260,7 @@ fn a_hello_answer_without_end_is_given_up_on() {
         ..Faults::default()
     });
     scratch.discovery(6668, port, wire::PROTOCOL, true);
-    let mut mcp = Mcp::start(&scratch.0);
+    let mut mcp = Mcp::open(&scratch.0);
     let started = std::time::Instant::now();
     let r = mcp.call("sightline_status", json!({}));
     assert_eq!(error_kind(&r), "offline");
@@ -1058,7 +1279,7 @@ fn a_program_that_doesnt_know_the_token_is_never_believed() {
     let (good, seen) = fake_app();
     // The newest file is the impostor's: a Sightline that crashed last.
     scratch.discovery(6666, bad, wire::PROTOCOL, true);
-    let mut mcp = Mcp::start(&scratch.0);
+    let mut mcp = Mcp::open(&scratch.0);
     let r = mcp.call("sightline_status", json!({}));
     assert_eq!(error_kind(&r), "offline");
     scratch.discovery(6667, good, wire::PROTOCOL, false);

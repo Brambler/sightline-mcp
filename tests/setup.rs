@@ -912,6 +912,28 @@ fn the_desktop_apps_own_copies_are_found() {
     assert_eq!(pc.setup(&["undo"])["error"], Value::Null);
 }
 
+/// As when Windows blocks it: what was there stays, and the player is told.
+#[test]
+fn an_assistant_that_windows_wont_start_loses_nothing() {
+    let pc = Pc::new();
+    for app in ["claude", "codex"] {
+        pc.write(app, &older());
+        std::fs::write(pc.root.join(format!("bin/{app}.exe")), "no program").unwrap();
+    }
+    let why = pc.press("claude")["error"].as_str().unwrap().to_owned();
+    assert!(why.contains("its program couldn't be started"), "{why}");
+    // Only Codex itself can say what is in its settings, so there is no button.
+    let v = pc.setup(&["list"]);
+    let codex = row(&v, "codex");
+    assert_eq!(
+        (&codex["state"], &codex["action"]),
+        (&json!("problem"), &Value::Null)
+    );
+    for app in ["claude", "codex"] {
+        assert_eq!(pc.entry(app), older());
+    }
+}
+
 #[test]
 fn it_wants_to_be_started_by_sightline() {
     let pc = Pc::with(&["claude"]);
